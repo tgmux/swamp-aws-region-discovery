@@ -93,6 +93,15 @@ Read-only. Needs `sts:GetCallerIdentity`, `ec2:DescribeRegions`,
 `ec2:DescribeNetworkInterfaces`, `ec2:DescribeVpcs` and `ec2:DescribeAddresses`
 — all included in AWS's `ReadOnlyAccess` managed policy.
 
+## Development
+
+Unit tests replace AWS with a fake client factory, so they need no credentials
+or network:
+
+```sh
+deno test --allow-env --allow-read extensions/behaviors/
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

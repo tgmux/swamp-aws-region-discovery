@@ -19,14 +19,18 @@
 import { z } from "npm:zod@4";
 import {
   DescribeAddressesCommand,
+  type DescribeAddressesCommandOutput,
   DescribeNetworkInterfacesCommand,
+  type DescribeNetworkInterfacesCommandOutput,
   DescribeRegionsCommand,
   type DescribeRegionsCommandOutput,
   DescribeVpcsCommand,
+  type DescribeVpcsCommandOutput,
   EC2Client,
 } from "npm:@aws-sdk/client-ec2@3.1177.0";
 import {
   GetCallerIdentityCommand,
+  type GetCallerIdentityCommandOutput,
   STSClient,
 } from "npm:@aws-sdk/client-sts@3.1177.0";
 
@@ -152,8 +156,50 @@ function credentialsFrom(g: GlobalArgs): Credentials | undefined {
   return undefined;
 }
 
-function ec2Client(region: string, credentials?: Credentials): EC2Client {
-  return new EC2Client({ region, credentials, maxAttempts: 5 });
+/** The slice of an AWS SDK client the scan uses. */
+export interface ScanClient {
+  /** Send a command; `T` is the command's output type. */
+  send<T>(
+    command: object,
+    options?: { abortSignal?: AbortSignal },
+  ): Promise<T>;
+  /** Release the client's connections. */
+  destroy(): void;
+}
+
+/** Builds the clients a scan uses. Tests pass stubs through `_clients`. */
+export interface ClientFactory {
+  /** EC2 client for a region. */
+  ec2(region: string): ScanClient;
+  /** STS client for a region. */
+  sts(region: string): ScanClient;
+}
+
+/** What EC2Client and STSClient have in common, as far as the scan cares. */
+interface SdkClient {
+  send(
+    command: never,
+    options?: { abortSignal?: AbortSignal },
+  ): Promise<unknown>;
+  destroy(): void;
+}
+
+function wrap(client: SdkClient): ScanClient {
+  return {
+    send: <T>(command: object, options?: { abortSignal?: AbortSignal }) =>
+      // The SDK's overloads can't be expressed generically; the caller names
+      // the output type of the command it sends.
+      client.send(command as never, options) as Promise<T>,
+    destroy: () => client.destroy(),
+  };
+}
+
+function sdkClients(credentials?: Credentials): ClientFactory {
+  return {
+    ec2: (region) =>
+      wrap(new EC2Client({ region, credentials, maxAttempts: 5 })),
+    sts: (region) => wrap(new STSClient({ region, credentials })),
+  };
 }
 
 function errorText(e: unknown): string {
@@ -173,7 +219,7 @@ function errorText(e: unknown): string {
  * IPs (Elastic or auto-assigned), plus IPv6 addresses.
  */
 async function scanInterfaces(
-  client: EC2Client,
+  client: ScanClient,
   region: string,
   signal?: AbortSignal,
 ): Promise<
@@ -184,7 +230,7 @@ async function scanInterfaces(
   const addresses: PublicAddress[] = [];
   let NextToken: string | undefined;
   do {
-    const page = await client.send(
+    const page = await client.send<DescribeNetworkInterfacesCommandOutput>(
       new DescribeNetworkInterfacesCommand({ MaxResults: 1000, NextToken }),
       { abortSignal: signal },
     );
@@ -235,13 +281,13 @@ async function scanInterfaces(
 }
 
 async function countNonDefaultVpcs(
-  client: EC2Client,
+  client: ScanClient,
   signal?: AbortSignal,
 ): Promise<number> {
   let count = 0;
   let NextToken: string | undefined;
   do {
-    const page = await client.send(
+    const page = await client.send<DescribeVpcsCommandOutput>(
       new DescribeVpcsCommand({
         Filters: [{ Name: "is-default", Values: ["false"] }],
         MaxResults: 1000,
@@ -256,13 +302,14 @@ async function countNonDefaultVpcs(
 }
 
 async function countElasticIps(
-  client: EC2Client,
+  client: ScanClient,
   signal?: AbortSignal,
 ): Promise<number> {
   // DescribeAddresses is not paginated.
-  const page = await client.send(new DescribeAddressesCommand({}), {
-    abortSignal: signal,
-  });
+  const page = await client.send<DescribeAddressesCommandOutput>(
+    new DescribeAddressesCommand({}),
+    { abortSignal: signal },
+  );
   return page.Addresses?.length ?? 0;
 }
 
@@ -334,7 +381,8 @@ export const behavior = {
         "List the account's regions and mark the ones that have network resources",
       arguments: ScanArgsSchema,
       execute: async (
-        args: ScanArgs,
+        // `_clients` is for tests only; it is not part of the arguments schema.
+        args: ScanArgs & { _clients?: ClientFactory },
         context: {
           globalArgs: GlobalArgs;
           signal?: AbortSignal;
@@ -352,6 +400,7 @@ export const behavior = {
         const g = context.globalArgs;
         const homeRegion = g.homeRegion ?? "us-east-2";
         const credentials = credentialsFrom(g);
+        const clients = args._clients ?? sdkClients(credentials);
         const signal = context.signal;
         const timeoutSeconds = args.regionTimeoutSeconds ?? 30;
 
@@ -367,16 +416,17 @@ export const behavior = {
           const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
           return signal ? AbortSignal.any([signal, timeout]) : timeout;
         };
-        const sts = new STSClient({ region: homeRegion, credentials });
-        const homeEc2 = ec2Client(homeRegion, credentials);
+        const sts = clients.sts(homeRegion);
+        const homeEc2 = clients.ec2(homeRegion);
         let accountId: string;
         let described: DescribeRegionsCommandOutput;
         try {
-          const identity = await sts.send(new GetCallerIdentityCommand({}), {
-            abortSignal: accountSignal(),
-          });
+          const identity = await sts.send<GetCallerIdentityCommandOutput>(
+            new GetCallerIdentityCommand({}),
+            { abortSignal: accountSignal() },
+          );
           accountId = identity.Account ?? "unknown";
-          described = await homeEc2.send(
+          described = await homeEc2.send<DescribeRegionsCommandOutput>(
             new DescribeRegionsCommand({ AllRegions: true }),
             { abortSignal: accountSignal() },
           );
@@ -448,7 +498,7 @@ export const behavior = {
               scannedAt: new Date().toISOString(),
             };
             if (!base.enabled || base.skipped) return base;
-            const client = ec2Client(r.name, credentials);
+            const client = clients.ec2(r.name);
             const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
             const regionSignal = signal
               ? AbortSignal.any([signal, timeout])
