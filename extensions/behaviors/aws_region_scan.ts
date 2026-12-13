@@ -7,6 +7,10 @@
  * `summary.activeRegions` list is meant to drive per-region inventory
  * workflows, so nobody has to remember where things were deployed.
  *
+ * The same pass over network interfaces records every public address on them
+ * (Elastic and auto-assigned IPv4, and IPv6) in one `publicIps` record per
+ * account, with what each address is attached to.
+ *
  * Read-only: calls only sts:GetCallerIdentity, ec2:DescribeRegions,
  * ec2:DescribeNetworkInterfaces, ec2:DescribeVpcs and ec2:DescribeAddresses.
  *
@@ -75,6 +79,43 @@ const RegionSchema = z.object({
 
 type RegionResult = z.infer<typeof RegionSchema>;
 
+const PublicAddressSchema = z.object({
+  region: z.string(),
+  address: z.string(),
+  family: z.enum(["ipv4", "ipv6"]),
+  privateIp: z.string().nullable(),
+  elasticIpAllocationId: z.string().nullable().describe(
+    "Set when the address is an Elastic IP; null for auto-assigned public IPv4.",
+  ),
+  ipOwnerId: z.string().nullable().describe(
+    "'amazon' for AWS-owned addresses, otherwise the owning account (BYOIP).",
+  ),
+  publicDnsName: z.string().nullable(),
+  networkInterfaceId: z.string(),
+  interfaceType: z.string().nullable().describe(
+    "e.g. interface (EC2), nat_gateway, network_load_balancer, lambda.",
+  ),
+  description: z.string().nullable(),
+  instanceId: z.string().nullable(),
+  vpcId: z.string().nullable(),
+  subnetId: z.string().nullable(),
+  availabilityZone: z.string().nullable(),
+});
+
+type PublicAddress = z.infer<typeof PublicAddressSchema>;
+
+const PublicIpsSchema = z.object({
+  accountId: z.string(),
+  label: z.string().nullable(),
+  regions: z.array(z.string()).describe(
+    "Regions whose interfaces were read successfully; addresses cover exactly these.",
+  ),
+  ipv4Count: z.number(),
+  ipv6Count: z.number(),
+  addresses: z.array(PublicAddressSchema),
+  scannedAt: z.string(),
+});
+
 const SummarySchema = z.object({
   accountId: z.string(),
   label: z.string().nullable(),
@@ -125,13 +166,21 @@ function errorText(e: unknown): string {
   return String(e);
 }
 
-/** Count network interfaces in a region, and how many carry a public IP. */
-async function countInterfaces(
+/**
+ * Walk every network interface in a region: count them, and collect every
+ * public address they carry — public IPv4 on the primary and secondary private
+ * IPs (Elastic or auto-assigned), plus IPv6 addresses.
+ */
+async function scanInterfaces(
   client: EC2Client,
+  region: string,
   signal?: AbortSignal,
-): Promise<{ total: number; withPublicIp: number }> {
+): Promise<
+  { total: number; withPublicIp: number; addresses: PublicAddress[] }
+> {
   let total = 0;
   let withPublicIp = 0;
+  const addresses: PublicAddress[] = [];
   let NextToken: string | undefined;
   do {
     const page = await client.send(
@@ -140,11 +189,48 @@ async function countInterfaces(
     );
     for (const eni of page.NetworkInterfaces ?? []) {
       total++;
-      if (eni.Association?.PublicIp) withPublicIp++;
+      const common = {
+        region,
+        networkInterfaceId: eni.NetworkInterfaceId ?? "",
+        interfaceType: eni.InterfaceType ?? null,
+        description: eni.Description || null,
+        instanceId: eni.Attachment?.InstanceId ?? null,
+        vpcId: eni.VpcId ?? null,
+        subnetId: eni.SubnetId ?? null,
+        availabilityZone: eni.AvailabilityZone ?? null,
+      };
+      let hasPublic = false;
+      for (const p of eni.PrivateIpAddresses ?? []) {
+        const a = p.Association;
+        if (!a?.PublicIp) continue;
+        hasPublic = true;
+        addresses.push({
+          ...common,
+          address: a.PublicIp,
+          family: "ipv4",
+          privateIp: p.PrivateIpAddress ?? null,
+          elasticIpAllocationId: a.AllocationId ?? null,
+          ipOwnerId: a.IpOwnerId ?? null,
+          publicDnsName: a.PublicDnsName || null,
+        });
+      }
+      for (const v6 of eni.Ipv6Addresses ?? []) {
+        if (!v6.Ipv6Address) continue;
+        addresses.push({
+          ...common,
+          address: v6.Ipv6Address,
+          family: "ipv6",
+          privateIp: null,
+          elasticIpAllocationId: null,
+          ipOwnerId: null,
+          publicDnsName: null,
+        });
+      }
+      if (hasPublic) withPublicIp++;
     }
     NextToken = page.NextToken;
   } while (NextToken);
-  return { total, withPublicIp };
+  return { total, withPublicIp, addresses };
 }
 
 async function countNonDefaultVpcs(
@@ -203,12 +289,18 @@ async function mapPool<T, R>(
 /** Behavior type that finds the regions an AWS account has resources in. */
 export const behavior = {
   type: "@dodgy-cloud/aws-region-scan",
-  version: "2026.12.13.2",
+  version: "2026.12.13.3",
   upgrades: [
     {
       toVersion: "2026.12.13.2",
       description:
         "Add skipRegions (defaults to an empty list, so existing definitions are unchanged)",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.13.3",
+      description:
+        "Record public IPs in a publicIps resource; global arguments unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -224,6 +316,13 @@ export const behavior = {
     region: {
       description: "Per-region activity counts",
       schema: RegionSchema,
+      lifetime: "infinite",
+      garbageCollection: 20,
+    },
+    publicIps: {
+      description:
+        "Every public IPv4 (Elastic and auto-assigned) and IPv6 address on the account's network interfaces",
+      schema: PublicIpsSchema,
       lifetime: "infinite",
       garbageCollection: 20,
     },
@@ -299,6 +398,9 @@ export const behavior = {
           },
         );
 
+        // Public addresses per successfully scanned region.
+        const addressesByRegion = new Map<string, PublicAddress[]>();
+
         const results: RegionResult[] = await mapPool(
           regions,
           args.concurrency ?? 6,
@@ -327,10 +429,11 @@ export const behavior = {
               : timeout;
             try {
               const [enis, vpcs, eips] = await Promise.all([
-                countInterfaces(client, regionSignal),
+                scanInterfaces(client, r.name, regionSignal),
                 countNonDefaultVpcs(client, regionSignal),
                 countElasticIps(client, regionSignal),
               ]);
+              addressesByRegion.set(r.name, enis.addresses);
               return {
                 ...base,
                 active: enis.total > 0 || vpcs > 0 || eips > 0,
@@ -392,6 +495,22 @@ export const behavior = {
               region: r.region,
               error: r.error as string,
             })),
+            scannedAt: new Date().toISOString(),
+          }),
+        );
+
+        const scannedRegions = [...addressesByRegion.keys()].sort();
+        const addresses = scannedRegions.flatMap((r) =>
+          addressesByRegion.get(r) ?? []
+        );
+        handles.push(
+          await context.writeResource("publicIps", "public-ips", {
+            accountId,
+            label: g.label ?? null,
+            regions: scannedRegions,
+            ipv4Count: addresses.filter((a) => a.family === "ipv4").length,
+            ipv6Count: addresses.filter((a) => a.family === "ipv6").length,
+            addresses,
             scannedAt: new Date().toISOString(),
           }),
         );

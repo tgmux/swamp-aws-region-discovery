@@ -11,7 +11,8 @@ with their opt-in status), then in each enabled region counts:
 - non-default VPCs
 - Elastic IPs
 
-A region with any of these is **active**. Network interfaces are the strongest
+A region with any of these is **active**. The same pass records every public address on those
+interfaces (see `publicIps` below). Network interfaces are the strongest
 signal: EC2, load balancers, NAT gateways, VPC endpoints, RDS, and Lambda/ECS
 in a VPC all create them. A region holding only the default VPC counts as
 unused. Services that live outside a VPC (S3, DynamoDB, SQS, Lambda without a
@@ -68,6 +69,19 @@ forEach:
   `scannedAt`.
 - `region` (one per region, named `region-<region>`) — opt-in status, enabled,
   skipped and active flags, the counts above, and any error.
+- `publicIps` (one per account, named `public-ips`) — every public address on
+  the account's network interfaces in the regions scanned: Elastic and
+  auto-assigned IPv4, and IPv6. Each entry has the region, `family`, private
+  IP, `elasticIpAllocationId` (null when auto-assigned), `ipOwnerId`, public
+  DNS name, and the interface it sits on (`networkInterfaceId`,
+  `interfaceType` such as `nat_gateway` or `network_load_balancer`,
+  `description`, `instanceId`, `vpcId`, `subnetId`, `availabilityZone`).
+  `regions` lists exactly the regions the addresses cover; skipped and errored
+  regions are not included.
+
+```sh
+swamp data query 'behavior("region-scan-prod") && name == "public-ips"' --select content
+```
 
 A region that errors (for example one blocked by an SCP) is recorded in
 `erroredRegions` and the scan carries on; the method fails only if every
