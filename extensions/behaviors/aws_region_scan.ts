@@ -21,6 +21,7 @@ import {
   DescribeAddressesCommand,
   DescribeNetworkInterfacesCommand,
   DescribeRegionsCommand,
+  type DescribeRegionsCommandOutput,
   DescribeVpcsCommand,
   EC2Client,
 } from "npm:@aws-sdk/client-ec2@3.1177.0";
@@ -57,7 +58,7 @@ const ScanArgsSchema = z.object({
     "How many regions to probe at once.",
   ),
   regionTimeoutSeconds: z.number().int().min(5).max(600).default(30).describe(
-    "Give up on a region after this long and record it as errored. Stops an unreachable regional endpoint from stalling the scan.",
+    "Give up on a call after this long. A region that times out is recorded as errored; the account-level calls fail the scan. Stops an unreachable endpoint from stalling it.",
   ),
 });
 
@@ -352,18 +353,44 @@ export const behavior = {
         const homeRegion = g.homeRegion ?? "us-east-2";
         const credentials = credentialsFrom(g);
         const signal = context.signal;
+        const timeoutSeconds = args.regionTimeoutSeconds ?? 30;
 
-        // Account-level calls: failures here mean bad credentials, so throw.
-        const identity = await new STSClient({
-          region: homeRegion,
-          credentials,
-        }).send(new GetCallerIdentityCommand({}), { abortSignal: signal });
-        const accountId = identity.Account ?? "unknown";
-
-        const described = await ec2Client(homeRegion, credentials).send(
-          new DescribeRegionsCommand({ AllRegions: true }),
-          { abortSignal: signal },
+        context.logger?.info(
+          "Scanning regions for {label} via {homeRegion}",
+          { label: g.label ?? "(unlabelled account)", homeRegion },
         );
+
+        // Account-level calls: failures here mean bad credentials or an
+        // unreachable home region, so throw. Bounded by the same timeout as a
+        // region probe so a dead endpoint can't hang the run.
+        const accountSignal = () => {
+          const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
+          return signal ? AbortSignal.any([signal, timeout]) : timeout;
+        };
+        const sts = new STSClient({ region: homeRegion, credentials });
+        const homeEc2 = ec2Client(homeRegion, credentials);
+        let accountId: string;
+        let described: DescribeRegionsCommandOutput;
+        try {
+          const identity = await sts.send(new GetCallerIdentityCommand({}), {
+            abortSignal: accountSignal(),
+          });
+          accountId = identity.Account ?? "unknown";
+          described = await homeEc2.send(
+            new DescribeRegionsCommand({ AllRegions: true }),
+            { abortSignal: accountSignal() },
+          );
+        } catch (e) {
+          if (signal?.aborted) throw e;
+          throw new Error(
+            `Account-level call in ${homeRegion} failed (check the credentials and that ${homeRegion} is reachable): ${
+              errorText(e)
+            }`,
+          );
+        } finally {
+          sts.destroy();
+          homeEc2.destroy();
+        }
         const regions = (described.Regions ?? [])
           .filter((r) => r.RegionName)
           .map((r) => ({
@@ -422,7 +449,6 @@ export const behavior = {
             };
             if (!base.enabled || base.skipped) return base;
             const client = ec2Client(r.name, credentials);
-            const timeoutSeconds = args.regionTimeoutSeconds ?? 30;
             const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
             const regionSignal = signal
               ? AbortSignal.any([signal, timeout])
