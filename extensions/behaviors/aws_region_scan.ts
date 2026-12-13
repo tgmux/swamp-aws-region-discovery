@@ -41,6 +41,9 @@ const GlobalArgsSchema = z.object({
   label: z.string().optional().describe(
     "Free-form account label recorded with the results, e.g. the profile name.",
   ),
+  skipRegions: z.array(z.string()).default([]).describe(
+    "Region names never to probe, e.g. ones whose endpoints are unreachable from where swamp runs. They are reported as skipped and never count as active.",
+  ),
 });
 
 type GlobalArgs = z.infer<typeof GlobalArgsSchema>;
@@ -60,6 +63,7 @@ const RegionSchema = z.object({
   region: z.string(),
   optInStatus: z.string(),
   enabled: z.boolean(),
+  skipped: z.boolean(),
   active: z.boolean(),
   networkInterfaces: z.number(),
   publicNetworkInterfaces: z.number(),
@@ -78,6 +82,7 @@ const SummarySchema = z.object({
   enabledRegions: z.array(z.string()),
   disabledRegions: z.array(z.string()),
   activeRegions: z.array(z.string()),
+  skippedRegions: z.array(z.string()),
   erroredRegions: z.array(z.object({ region: z.string(), error: z.string() })),
   scannedAt: z.string(),
 });
@@ -198,7 +203,15 @@ async function mapPool<T, R>(
 /** Behavior type that finds the regions an AWS account has resources in. */
 export const behavior = {
   type: "@dodgy-cloud/aws-region-scan",
-  version: "2026.12.13.1",
+  version: "2026.12.13.2",
+  upgrades: [
+    {
+      toVersion: "2026.12.13.2",
+      description:
+        "Add skipRegions (defaults to an empty list, so existing definitions are unchanged)",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   globalArguments: GlobalArgsSchema,
   resources: {
     summary: {
@@ -262,6 +275,21 @@ export const behavior = {
         const isEnabled = (s: string) =>
           s === "opt-in-not-required" || s === "opted-in";
 
+        const skip = new Set(
+          (g.skipRegions ?? []).map((r) => r.trim().toLowerCase()).filter(
+            Boolean,
+          ),
+        );
+        const known = new Set(regions.map((r) => r.name));
+        for (const name of skip) {
+          if (!known.has(name)) {
+            context.logger?.warning(
+              "skipRegions lists {region}, which this account does not have; check the spelling",
+              { region: name },
+            );
+          }
+        }
+
         context.logger?.info(
           "Account {accountId}: {enabled} of {total} regions enabled",
           {
@@ -275,10 +303,13 @@ export const behavior = {
           regions,
           args.concurrency ?? 6,
           async (r) => {
+            const enabled = isEnabled(r.optInStatus);
             const base = {
               region: r.name,
               optInStatus: r.optInStatus,
-              enabled: isEnabled(r.optInStatus),
+              enabled,
+              // Only an enabled region can be skipped; a disabled one stays disabled.
+              skipped: enabled && skip.has(r.name),
               active: false,
               networkInterfaces: 0,
               publicNetworkInterfaces: 0,
@@ -287,7 +318,7 @@ export const behavior = {
               error: null as string | null,
               scannedAt: new Date().toISOString(),
             };
-            if (!base.enabled) return base;
+            if (!base.enabled || base.skipped) return base;
             const client = ec2Client(r.name, credentials);
             const timeoutSeconds = args.regionTimeoutSeconds ?? 30;
             const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
@@ -328,10 +359,12 @@ export const behavior = {
         );
 
         const enabled = results.filter((r) => r.enabled);
-        const errored = enabled.filter((r) => r.error !== null);
-        if (enabled.length > 0 && errored.length === enabled.length) {
+        const skipped = enabled.filter((r) => r.skipped);
+        const probed = enabled.filter((r) => !r.skipped);
+        const errored = probed.filter((r) => r.error !== null);
+        if (probed.length > 0 && errored.length === probed.length) {
           throw new Error(
-            `Every enabled region failed; first error: ${errored[0].error}`,
+            `Every probed region failed; first error: ${errored[0].error}`,
           );
         }
 
@@ -354,6 +387,7 @@ export const behavior = {
               r.region
             ),
             activeRegions,
+            skippedRegions: skipped.map((r) => r.region),
             erroredRegions: errored.map((r) => ({
               region: r.region,
               error: r.error as string,

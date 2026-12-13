@@ -32,6 +32,16 @@ swamp behavior run region-scan-prod scan
 
 Leave the keys out to use the default AWS credential chain instead.
 
+To leave regions out of the scan, list them in the definition. A skipped
+region is never probed, is reported in `skippedRegions`, and never counts as
+active:
+
+```yaml
+globalArguments:
+  skipRegions:
+    - me-south-1
+```
+
 Drive a per-region workflow step from the result:
 
 ```yaml
@@ -47,15 +57,17 @@ forEach:
 | `accessKeyId`, `secretAccessKey`, `sessionToken` | Optional credentials (sensitive; use `vault.get`). |
 | `homeRegion` | Region for the account-level calls. Default `us-east-2`. |
 | `label` | Free-form label stored with the results, e.g. a profile name. |
+| `skipRegions` | Regions never to probe, e.g. ones unreachable from where swamp runs. Default `[]`. |
 
 `scan` takes `concurrency` (default 6): how many regions to probe at once.
 
 ## Output
 
 - `summary` — `accountId`, `label`, `homeRegion`, `enabledRegions`,
-  `disabledRegions`, `activeRegions`, `erroredRegions`, `scannedAt`.
-- `region` (one per region, named `region-<region>`) — opt-in status, enabled
-  and active flags, the counts above, and any error.
+  `disabledRegions`, `activeRegions`, `skippedRegions`, `erroredRegions`,
+  `scannedAt`.
+- `region` (one per region, named `region-<region>`) — opt-in status, enabled,
+  skipped and active flags, the counts above, and any error.
 
 A region that errors (for example one blocked by an SCP) is recorded in
 `erroredRegions` and the scan carries on; the method fails only if every
