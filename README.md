@@ -1,8 +1,8 @@
 # @dodgy-cloud/aws-region-scan
 
-A swamp behavior that works out which AWS regions an account actually has
-things in, so region-by-region inventory doesn't depend on someone remembering
-(or forgetting) where resources were deployed.
+A swamp behavior that works out which AWS regions an account actually has things
+in, so region-by-region inventory doesn't depend on someone remembering (or
+forgetting) where resources were deployed.
 
 `scan` lists every region with `ec2:DescribeRegions` (opt-in regions included,
 with their opt-in status), then in each enabled region counts:
@@ -11,12 +11,12 @@ with their opt-in status), then in each enabled region counts:
 - non-default VPCs
 - Elastic IPs
 
-A region with any of these is **active**. The same pass records every public address on those
-interfaces (see `publicIps` below). Network interfaces are the strongest
-signal: EC2, load balancers, NAT gateways, VPC endpoints, RDS, and Lambda/ECS
-in a VPC all create them. A region holding only the default VPC counts as
-unused. Services that live outside a VPC (S3, DynamoDB, SQS, Lambda without a
-VPC) are not detected.
+A region with any of these is **active**. The same pass records every public
+address on those interfaces (see `publicIps` below). Network interfaces are the
+strongest signal: EC2, load balancers, NAT gateways, VPC endpoints, RDS, and
+Lambda/ECS in a VPC all create them. A region holding only the default VPC
+counts as unused. Services that live outside a VPC (S3, DynamoDB, SQS, Lambda
+without a VPC) are not detected.
 
 ## Usage
 
@@ -33,9 +33,8 @@ swamp behavior run region-scan-prod scan
 
 Leave the keys out to use the default AWS credential chain instead.
 
-To leave regions out of the scan, list them in the definition. A skipped
-region is never probed, is reported in `skippedRegions`, and never counts as
-active:
+To leave regions out of the scan, list them in the definition. A skipped region
+is never probed, is reported in `skippedRegions`, and never counts as active:
 
 ```yaml
 globalArguments:
@@ -53,39 +52,57 @@ forEach:
 
 ## Global arguments
 
-| Argument | Description |
-| --- | --- |
-| `accessKeyId`, `secretAccessKey`, `sessionToken` | Optional credentials (sensitive; use `vault.get`). |
-| `homeRegion` | Region for the account-level calls. Default `us-east-2`. |
-| `label` | Free-form label stored with the results, e.g. a profile name. |
-| `skipRegions` | Regions never to probe, e.g. ones unreachable from where swamp runs. Default `[]`. |
+| Argument                                         | Description                                                                                                                                         |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accessKeyId`, `secretAccessKey`, `sessionToken` | Optional credentials (sensitive; use `vault.get`). Set both keys or none; an empty value is an error, never a silent fallback to the default chain. |
+| `homeRegion`                                     | Region for the account-level calls. Default `us-east-2`.                                                                                            |
+| `label`                                          | Free-form label stored with the results, e.g. a profile name.                                                                                       |
+| `skipRegions`                                    | Regions never to probe, e.g. ones unreachable from where swamp runs. Default `[]`.                                                                  |
 
-`scan` takes `concurrency` (default 6): how many regions to probe at once.
+`scan` takes two arguments:
+
+- `concurrency` (default 6): how many regions to probe at once.
+- `regionTimeoutSeconds` (default 30): time limit for probing one region, all of
+  its calls and pages included, and for each account-level call. A region that
+  runs out is recorded as errored; an account-level call that runs out fails the
+  scan.
 
 ## Output
 
 - `summary` — `accountId`, `label`, `homeRegion`, `enabledRegions`,
   `disabledRegions`, `activeRegions`, `skippedRegions`, `erroredRegions`,
-  `scannedAt`.
-- `region` (one per region, named `region-<region>`) — opt-in status, enabled,
-  skipped and active flags, the counts above, and any error.
-- `publicIps` (one per account, named `public-ips`) — every public address on
-  the account's network interfaces in the regions scanned: Elastic and
-  auto-assigned IPv4, and IPv6. Each entry has the region, `family`, private
-  IP, `elasticIpAllocationId` (null when auto-assigned), `ipOwnerId`, public
-  DNS name, and the interface it sits on (`networkInterfaceId`,
-  `interfaceType` such as `nat_gateway` or `network_load_balancer`,
-  `description`, `instanceId`, `vpcId`, `subnetId`, `availabilityZone`).
-  `regions` lists exactly the regions the addresses cover; skipped and errored
-  regions are not included.
+  `assumedActiveRegions`, `complete`, `scannedAt`.
+- `region` (one per region, named `region-<region>`) — opt-in status; enabled,
+  skipped and active flags; `lastKnownActive`; the counts above; and any error.
+  Counts are `null` when the region was not probed (disabled, skipped) or its
+  probe errored, so unknown never reads as empty.
+- `publicIps` (one per account, named `public-ips`) — every public address in
+  the regions scanned: Elastic and auto-assigned IPv4 and IPv6 on network
+  interfaces, plus Elastic IPs not associated with any interface. Each entry has
+  the region, `family`, private IP, `elasticIpAllocationId` (null when
+  auto-assigned), `ipOwnerId`, public DNS name, and the interface it sits on
+  (`networkInterfaceId`, `interfaceType` such as `nat_gateway` or
+  `network_load_balancer`, `description`, `instanceId`, `vpcId`, `subnetId`,
+  `availabilityZone`; all null for an unassociated Elastic IP). `regions` lists
+  exactly the regions the addresses cover; skipped and errored regions are not
+  included. Every IPv6 address on an interface is listed, whether or not it is
+  routable from the internet.
 
 ```sh
 swamp data query 'behavior("region-scan-prod") && name == "public-ips"' --select content
 ```
 
-A region that errors (for example one blocked by an SCP) is recorded in
-`erroredRegions` and the scan carries on; the method fails only if every
-enabled region errors, or if the account-level calls fail.
+### Errors
+
+A region that errors (blocked by an SCP, throttled, unreachable) is recorded in
+`erroredRegions`, `complete` is false, and the scan carries on. If the region
+was active at its last successful probe it stays in `activeRegions` (and is
+listed in `assumedActiveRegions`), so an inventory driven by `activeRegions`
+still visits it rather than silently dropping it. A region that has never been
+probed successfully is left out.
+
+The method fails, without writing anything, if every probed region errors or if
+the account-level calls fail.
 
 ## Permissions
 

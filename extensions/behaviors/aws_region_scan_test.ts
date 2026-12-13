@@ -119,6 +119,8 @@ interface RunOptions {
   globalArgs?: Record<string, unknown>;
   timeoutSeconds?: number;
   signal?: AbortSignal;
+  /** Records from earlier runs, keyed by instance name. */
+  stored?: Record<string, Record<string, unknown>>;
 }
 
 function setup(fake: FakeAws, options: RunOptions = {}) {
@@ -131,6 +133,7 @@ function setup(fake: FakeAws, options: RunOptions = {}) {
     },
     methodName: "scan",
     ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.stored ? { storedResources: options.stored } : {}),
   });
   const run = () =>
     behavior.methods.scan.execute(
@@ -302,7 +305,13 @@ Deno.test("a failing region is recorded and the rest of the scan carries on", as
   assertEquals(errored.map((e) => e.region), ["us-west-2"]);
   assertStringIncludes(errored[0].error, "UnauthorizedOperation");
   assertStringIncludes(errored[0].error, "blocked by an SCP");
-  assertEquals(t.written("region-us-west-2")!.active, false);
+  // Unknown, not empty: an errored region's counts are null, not zero.
+  const west = t.written("region-us-west-2")!;
+  assertEquals(west.active, null);
+  assertEquals(west.networkInterfaces, null);
+  assertEquals(west.lastKnownActive, null);
+  assertEquals(summary.complete, false);
+  assertEquals(summary.assumedActiveRegions, []);
   // Addresses cover only the regions that were read successfully.
   assertEquals(t.written("public-ips")!.regions, ["us-east-2"]);
   assert(t.getLogsByLevel("warning").length > 0);
@@ -365,13 +374,174 @@ Deno.test("cancelling the run stops it instead of recording region errors", asyn
   assertEquals(t.getWrittenResources().length, 0);
 });
 
-Deno.test("refuses half a set of credentials", async () => {
+for (
+  const [name, creds] of [
+    ["only an access key", { accessKeyId: "AKIAEXAMPLE" }],
+    ["empty keys", { accessKeyId: "", secretAccessKey: "" }],
+    ["a session token alone", { sessionToken: "token" }],
+    ["an empty session token", {
+      accessKeyId: "AKIAEXAMPLE",
+      secretAccessKey: "secret",
+      sessionToken: "",
+    }],
+  ] as const
+) {
+  Deno.test(`refuses incomplete credentials: ${name}`, async () => {
+    const fake = account();
+    const t = setup(fake, { globalArgs: creds });
+    const error = await assertRejects(() => t.run(), Error);
+    assertStringIncludes(error.message, "Credential arguments are incomplete");
+    assertEquals(fake.calls.length, 0);
+  });
+}
+
+Deno.test("an errored region that was active last time stays on the list", async () => {
+  const fake = account({
+    "ec2:us-east-2:DescribeAddresses": () => ({
+      Addresses: [{ PublicIp: "198.51.100.8" }],
+    }),
+    "ec2:us-west-2:DescribeNetworkInterfaces": () => {
+      throw awsError("RequestLimitExceeded", "slow down");
+    },
+  });
+  const t = setup(fake, {
+    stored: {
+      "region-us-west-2": {
+        region: "us-west-2",
+        enabled: true,
+        skipped: false,
+        active: null,
+        lastKnownActive: true,
+        error: "earlier failure",
+      },
+    },
+  });
+  await t.run();
+
+  const summary = t.written("summary")!;
+  assertEquals(summary.activeRegions, ["us-east-2", "us-west-2"]);
+  assertEquals(summary.assumedActiveRegions, ["us-west-2"]);
+  assertEquals(summary.complete, false);
+  const west = t.written("region-us-west-2")!;
+  assertEquals(west.active, null);
+  assertEquals(west.lastKnownActive, true);
+  const warnings = t.getLogsByLevel("warning").map((l) => JSON.stringify(l));
+  assert(warnings.some((w) => w.includes("last successful probe")));
+});
+
+Deno.test("history from before lastKnownActive existed is honoured", async () => {
+  const fake = account({
+    "ec2:us-west-2:DescribeVpcs": () => {
+      throw awsError("RequestLimitExceeded", "slow down");
+    },
+  });
+  const t = setup(fake, {
+    stored: {
+      // The pre-change shape: a successful probe with active true.
+      "region-us-west-2": {
+        region: "us-west-2",
+        enabled: true,
+        skipped: false,
+        active: true,
+        error: null,
+      },
+    },
+  });
+  await t.run();
+  assertEquals(t.written("summary")!.assumedActiveRegions, ["us-west-2"]);
+  assertEquals(t.written("region-us-west-2")!.lastKnownActive, true);
+});
+
+Deno.test("a successful probe resets lastKnownActive to what it saw", async () => {
   const fake = account();
-  const t = setup(fake, { globalArgs: { accessKeyId: "AKIAEXAMPLE" } });
-  const error = await assertRejects(() => t.run(), Error);
-  assertStringIncludes(
-    error.message,
-    "Set both accessKeyId and secretAccessKey",
-  );
-  assertEquals(fake.calls.length, 0);
+  const t = setup(fake, {
+    stored: {
+      "region-us-west-2": {
+        region: "us-west-2",
+        enabled: true,
+        skipped: false,
+        active: true,
+        lastKnownActive: true,
+        error: null,
+      },
+    },
+  });
+  await t.run();
+  const west = t.written("region-us-west-2")!;
+  assertEquals(west.active, false);
+  assertEquals(west.lastKnownActive, false);
+  assertEquals(t.written("summary")!.complete, true);
+});
+
+Deno.test("an Elastic IP on no interface is recorded once, an associated one is not duplicated", async () => {
+  const fake = account({
+    "ec2:us-east-2:DescribeNetworkInterfaces": () => ({
+      NetworkInterfaces: [{
+        NetworkInterfaceId: "eni-1",
+        InterfaceType: "interface",
+        PrivateIpAddresses: [{
+          PrivateIpAddress: "10.0.0.10",
+          Association: {
+            PublicIp: "198.51.100.20",
+            AllocationId: "eipalloc-on",
+            IpOwnerId: ACCOUNT,
+          },
+        }],
+      }],
+    }),
+    "ec2:us-east-2:DescribeAddresses": () => ({
+      Addresses: [
+        {
+          PublicIp: "198.51.100.20",
+          AllocationId: "eipalloc-on",
+          AssociationId: "eipassoc-1",
+          NetworkInterfaceId: "eni-1",
+        },
+        { PublicIp: "198.51.100.21", AllocationId: "eipalloc-idle" },
+      ],
+    }),
+  });
+  const t = setup(fake);
+  await t.run();
+
+  assertEquals(t.written("region-us-east-2")!.elasticIps, 2);
+  const addresses = t.written("public-ips")!.addresses as Array<
+    Record<string, unknown>
+  >;
+  assertEquals(addresses.map((a) => a.address).sort(), [
+    "198.51.100.20",
+    "198.51.100.21",
+  ]);
+  const idle = addresses.find((a) => a.address === "198.51.100.21")!;
+  assertEquals(idle.networkInterfaceId, null);
+  assertEquals(idle.elasticIpAllocationId, "eipalloc-idle");
+  assertEquals(t.written("public-ips")!.ipv4Count, 2);
+});
+
+Deno.test("skipping every enabled region writes an empty, complete result", async () => {
+  const fake = account();
+  const t = setup(fake, {
+    globalArgs: { skipRegions: ["us-east-2", "us-west-2"] },
+  });
+  await t.run();
+  const summary = t.written("summary")!;
+  assertEquals(summary.activeRegions, []);
+  assertEquals(summary.skippedRegions, ["us-east-2", "us-west-2"]);
+  assertEquals(summary.complete, true);
+  assertEquals(t.written("public-ips")!.regions, []);
+  assertEquals(t.written("region-us-east-2")!.networkInterfaces, null);
+});
+
+Deno.test("sends valid page sizes and normalises the home region", async () => {
+  const fake = account();
+  const t = setup(fake, { globalArgs: { homeRegion: " US-EAST-2 " } });
+  await t.run();
+  assertEquals(t.written("summary")!.homeRegion, "us-east-2");
+  for (const call of fake.callsTo("DescribeNetworkInterfaces")) {
+    assertEquals(call.input.MaxResults, 1000);
+  }
+  for (const call of fake.callsTo("DescribeVpcs")) {
+    assertEquals(call.input.MaxResults, 1000);
+  }
+  assertEquals(fake.callsTo("DescribeRegions")[0].input.AllRegions, true);
 });

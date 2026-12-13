@@ -62,7 +62,7 @@ const ScanArgsSchema = z.object({
     "How many regions to probe at once.",
   ),
   regionTimeoutSeconds: z.number().int().min(5).max(600).default(30).describe(
-    "Give up on a call after this long. A region that times out is recorded as errored; the account-level calls fail the scan. Stops an unreachable endpoint from stalling it.",
+    "Time limit in seconds for probing one region (all of its calls and pages) and for each account-level call. A region that runs out is recorded as errored; an account-level call that does fails the scan.",
   ),
 });
 
@@ -73,11 +73,18 @@ const RegionSchema = z.object({
   optInStatus: z.string(),
   enabled: z.boolean(),
   skipped: z.boolean(),
-  active: z.boolean(),
-  networkInterfaces: z.number(),
-  publicNetworkInterfaces: z.number(),
-  nonDefaultVpcs: z.number(),
-  elasticIps: z.number(),
+  active: z.boolean().nullable().describe(
+    "Whether the region has network resources; null when the probe errored.",
+  ),
+  lastKnownActive: z.boolean().nullable().describe(
+    "active from the most recent successful probe of this region (this one if it succeeded); null if it has never been probed successfully.",
+  ),
+  networkInterfaces: z.number().nullable(),
+  publicNetworkInterfaces: z.number().nullable().describe(
+    "Interfaces carrying at least one public IPv4 address.",
+  ),
+  nonDefaultVpcs: z.number().nullable(),
+  elasticIps: z.number().nullable(),
   error: z.string().nullable(),
   scannedAt: z.string(),
 });
@@ -93,12 +100,14 @@ const PublicAddressSchema = z.object({
     "Set when the address is an Elastic IP; null for auto-assigned public IPv4.",
   ),
   ipOwnerId: z.string().nullable().describe(
-    "'amazon' for AWS-owned addresses, otherwise the owning account (BYOIP).",
+    "Owner reported by AWS: 'amazon' for auto-assigned public IPv4, the account ID for Elastic IPs (including BYOIP).",
   ),
   publicDnsName: z.string().nullable(),
-  networkInterfaceId: z.string(),
+  networkInterfaceId: z.string().nullable().describe(
+    "null for an Elastic IP that is not associated with any interface.",
+  ),
   interfaceType: z.string().nullable().describe(
-    "e.g. interface (EC2), nat_gateway, network_load_balancer, lambda.",
+    "e.g. interface (EC2), nat_gateway, network_load_balancer, lambda; null for an unassociated Elastic IP.",
   ),
   description: z.string().nullable(),
   instanceId: z.string().nullable(),
@@ -127,9 +136,17 @@ const SummarySchema = z.object({
   homeRegion: z.string(),
   enabledRegions: z.array(z.string()),
   disabledRegions: z.array(z.string()),
-  activeRegions: z.array(z.string()),
+  activeRegions: z.array(z.string()).describe(
+    "Regions to inventory: active now, or errored this run but active at their last successful probe.",
+  ),
   skippedRegions: z.array(z.string()),
   erroredRegions: z.array(z.object({ region: z.string(), error: z.string() })),
+  assumedActiveRegions: z.array(z.string()).describe(
+    "The errored regions included in activeRegions because they were active at their last successful probe.",
+  ),
+  complete: z.boolean().describe(
+    "True when every probed region was read successfully this run.",
+  ),
   scannedAt: z.string(),
 });
 
@@ -139,21 +156,30 @@ interface Credentials {
   sessionToken?: string;
 }
 
-/** Explicit keys when both halves are given, otherwise the default chain. */
+/**
+ * Explicit keys when any credential argument is set, otherwise the default
+ * chain. A credential argument that is set but empty (for example a vault
+ * value that resolved to "") is an error, never a silent fallback to whatever
+ * ambient credentials the host has.
+ */
 function credentialsFrom(g: GlobalArgs): Credentials | undefined {
-  if (g.accessKeyId && g.secretAccessKey) {
-    return {
-      accessKeyId: g.accessKeyId,
-      secretAccessKey: g.secretAccessKey,
-      ...(g.sessionToken ? { sessionToken: g.sessionToken } : {}),
-    };
+  const { accessKeyId, secretAccessKey, sessionToken } = g;
+  if (
+    accessKeyId === undefined && secretAccessKey === undefined &&
+    sessionToken === undefined
+  ) {
+    return undefined;
   }
-  if (g.accessKeyId || g.secretAccessKey) {
+  if (!accessKeyId || !secretAccessKey || sessionToken === "") {
     throw new Error(
-      "Set both accessKeyId and secretAccessKey, or neither to use the default AWS credential chain.",
+      "Credential arguments are incomplete: set both accessKeyId and secretAccessKey to non-empty values (sessionToken optional, but not empty), or set none of them to use the default AWS credential chain.",
     );
   }
-  return undefined;
+  return {
+    accessKeyId,
+    secretAccessKey,
+    ...(sessionToken ? { sessionToken } : {}),
+  };
 }
 
 /** The slice of an AWS SDK client the scan uses. */
@@ -301,16 +327,40 @@ async function countNonDefaultVpcs(
   return count;
 }
 
-async function countElasticIps(
+/**
+ * Count the region's Elastic IPs and return the ones not associated with any
+ * network interface; associated ones are already found on their interface.
+ */
+async function scanElasticIps(
   client: ScanClient,
+  region: string,
   signal?: AbortSignal,
-): Promise<number> {
+): Promise<{ total: number; unassociated: PublicAddress[] }> {
   // DescribeAddresses is not paginated.
   const page = await client.send<DescribeAddressesCommandOutput>(
     new DescribeAddressesCommand({}),
     { abortSignal: signal },
   );
-  return page.Addresses?.length ?? 0;
+  const all = page.Addresses ?? [];
+  const unassociated: PublicAddress[] = all
+    .filter((a) => a.PublicIp && !a.NetworkInterfaceId && !a.AssociationId)
+    .map((a) => ({
+      region,
+      address: a.PublicIp as string,
+      family: "ipv4" as const,
+      privateIp: null,
+      elasticIpAllocationId: a.AllocationId ?? null,
+      ipOwnerId: a.NetworkInterfaceOwnerId ?? null,
+      publicDnsName: null,
+      networkInterfaceId: null,
+      interfaceType: null,
+      description: null,
+      instanceId: null,
+      vpcId: null,
+      subnetId: null,
+      availabilityZone: null,
+    }));
+  return { total: all.length, unassociated };
 }
 
 /** Run `fn` over `items` with at most `limit` in flight. */
@@ -369,7 +419,7 @@ export const behavior = {
     },
     publicIps: {
       description:
-        "Every public IPv4 (Elastic and auto-assigned) and IPv6 address on the account's network interfaces",
+        "Every public IPv4 (Elastic and auto-assigned) and IPv6 address on the account's network interfaces, plus Elastic IPs not associated with any interface",
       schema: PublicIpsSchema,
       lifetime: "infinite",
       garbageCollection: 20,
@@ -395,10 +445,13 @@ export const behavior = {
             name: string,
             data: Record<string, unknown>,
           ) => Promise<{ name: string }>;
+          readResource?: (
+            instanceName: string,
+          ) => Promise<Record<string, unknown> | null>;
         },
       ) => {
         const g = context.globalArgs;
-        const homeRegion = g.homeRegion ?? "us-east-2";
+        const homeRegion = (g.homeRegion ?? "us-east-2").trim().toLowerCase();
         const credentials = credentialsFrom(g);
         const clients = args._clients ?? sdkClients(credentials);
         const signal = context.signal;
@@ -478,6 +531,30 @@ export const behavior = {
         // Public addresses per successfully scanned region.
         const addressesByRegion = new Map<string, PublicAddress[]>();
 
+        /**
+         * active from the region's most recent successful probe, read from its
+         * previous record; null when there is none. Records written before
+         * lastKnownActive existed count only if that probe succeeded.
+         */
+        const lastKnownActive = async (
+          region: string,
+        ): Promise<boolean | null> => {
+          let prev: Record<string, unknown> | null = null;
+          try {
+            prev = await context.readResource?.(`region-${region}`) ?? null;
+          } catch {
+            return null; // No usable history; treat as never probed.
+          }
+          if (!prev) return null;
+          if (typeof prev.lastKnownActive === "boolean") {
+            return prev.lastKnownActive;
+          }
+          return prev.error == null && prev.enabled === true &&
+              prev.skipped !== true && typeof prev.active === "boolean"
+            ? prev.active
+            : null;
+        };
+
         const results: RegionResult[] = await mapPool(
           regions,
           args.concurrency ?? 6,
@@ -489,15 +566,23 @@ export const behavior = {
               enabled,
               // Only an enabled region can be skipped; a disabled one stays disabled.
               skipped: enabled && skip.has(r.name),
-              active: false,
-              networkInterfaces: 0,
-              publicNetworkInterfaces: 0,
-              nonDefaultVpcs: 0,
-              elasticIps: 0,
+              // Disabled and skipped regions are not inventoried; their counts
+              // are unknown rather than zero.
+              active: false as boolean | null,
+              lastKnownActive: null as boolean | null,
+              networkInterfaces: null as number | null,
+              publicNetworkInterfaces: null as number | null,
+              nonDefaultVpcs: null as number | null,
+              elasticIps: null as number | null,
               error: null as string | null,
               scannedAt: new Date().toISOString(),
             };
-            if (!base.enabled || base.skipped) return base;
+            if (!base.enabled || base.skipped) {
+              return {
+                ...base,
+                lastKnownActive: await lastKnownActive(r.name),
+              };
+            }
             const client = clients.ec2(r.name);
             const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
             const regionSignal = signal
@@ -507,16 +592,21 @@ export const behavior = {
               const [enis, vpcs, eips] = await Promise.all([
                 scanInterfaces(client, r.name, regionSignal),
                 countNonDefaultVpcs(client, regionSignal),
-                countElasticIps(client, regionSignal),
+                scanElasticIps(client, r.name, regionSignal),
               ]);
-              addressesByRegion.set(r.name, enis.addresses);
+              addressesByRegion.set(r.name, [
+                ...enis.addresses,
+                ...eips.unassociated,
+              ]);
+              const active = enis.total > 0 || vpcs > 0 || eips.total > 0;
               return {
                 ...base,
-                active: enis.total > 0 || vpcs > 0 || eips > 0,
+                active,
+                lastKnownActive: active,
                 networkInterfaces: enis.total,
                 publicNetworkInterfaces: enis.withPublicIp,
                 nonDefaultVpcs: vpcs,
-                elasticIps: eips,
+                elasticIps: eips.total,
               };
             } catch (e) {
               // A cancelled run stops here; it must not look like a region error.
@@ -530,7 +620,13 @@ export const behavior = {
                 region: r.name,
                 error,
               });
-              return { ...base, error };
+              // Unknown, not empty: counts stay null and active is null.
+              return {
+                ...base,
+                active: null,
+                lastKnownActive: await lastKnownActive(r.name),
+                error,
+              };
             } finally {
               client.destroy();
             }
@@ -553,9 +649,20 @@ export const behavior = {
             await context.writeResource("region", `region-${r.region}`, r),
           );
         }
-        const activeRegions = results.filter((r) => r.active).map((r) =>
-          r.region
-        );
+        // A region that errored this run but was active at its last good
+        // probe stays on the list, so inventory still visits it instead of
+        // silently dropping it.
+        const assumedActive = errored.filter((r) => r.lastKnownActive === true)
+          .map((r) => r.region);
+        for (const region of assumedActive) {
+          context.logger?.warning(
+            "Region {region} errored but was active at its last successful probe; keeping it in activeRegions",
+            { region },
+          );
+        }
+        const activeRegions = results
+          .filter((r) => r.active === true || assumedActive.includes(r.region))
+          .map((r) => r.region);
         handles.push(
           await context.writeResource("summary", "summary", {
             accountId,
@@ -571,6 +678,8 @@ export const behavior = {
               region: r.region,
               error: r.error as string,
             })),
+            assumedActiveRegions: assumedActive,
+            complete: errored.length === 0,
             scannedAt: new Date().toISOString(),
           }),
         );
@@ -592,11 +701,13 @@ export const behavior = {
         );
 
         context.logger?.info(
-          "Account {accountId}: active in {count} regions: {regions}",
+          "Account {accountId}: active in {count} regions: {regions}; {errored} errored, {skipped} skipped",
           {
             accountId,
             count: activeRegions.length,
             regions: activeRegions.join(", ") || "(none)",
+            errored: errored.length,
+            skipped: skipped.length,
           },
         );
         return { dataHandles: handles };
