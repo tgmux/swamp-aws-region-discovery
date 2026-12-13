@@ -1,0 +1,18 @@
+manifestVersion: 1
+name: "@dodgy-cloud/aws-region-scan"
+version: "2026.12.13.1"
+description: >-
+  Finds the AWS regions an account actually uses. Lists every region
+  (opt-in ones included) and marks a region active when it has network
+  interfaces, non-default VPCs or Elastic IPs, so per-region inventory
+  workflows can follow the account instead of a hand-kept region list.
+repository: https://github.com/tgmux/swamp-aws-region-discovery
+behaviors:
+  - aws_region_scan.ts
+additionalFiles:
+  - README.md
+labels:
+  - aws
+  - regions
+  - discovery
+  - inventory
