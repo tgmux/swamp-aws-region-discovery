@@ -8,8 +8,9 @@
  * workflows, so nobody has to remember where things were deployed.
  *
  * The same pass over network interfaces records every public address on them
- * (Elastic and auto-assigned IPv4, and IPv6) in one `publicIps` record per
- * account, with what each address is attached to.
+ * (Elastic and auto-assigned IPv4, and IPv6), plus Elastic IPs associated with
+ * no interface, in one `publicIps` record per account, with what each address
+ * is attached to.
  *
  * Read-only: calls only sts:GetCallerIdentity, ec2:DescribeRegions,
  * ec2:DescribeNetworkInterfaces, ec2:DescribeVpcs and ec2:DescribeAddresses.
@@ -170,7 +171,11 @@ function credentialsFrom(g: GlobalArgs): Credentials | undefined {
   ) {
     return undefined;
   }
-  if (!accessKeyId || !secretAccessKey || sessionToken === "") {
+  // Set but blank (e.g. a vault value that resolved to "") counts as missing.
+  if (
+    !accessKeyId?.trim() || !secretAccessKey?.trim() ||
+    (sessionToken !== undefined && !sessionToken.trim())
+  ) {
     throw new Error(
       "Credential arguments are incomplete: set both accessKeyId and secretAccessKey to non-empty values (sessionToken optional, but not empty), or set none of them to use the default AWS credential chain.",
     );
@@ -264,7 +269,7 @@ async function scanInterfaces(
       total++;
       const common = {
         region,
-        networkInterfaceId: eni.NetworkInterfaceId ?? "",
+        networkInterfaceId: eni.NetworkInterfaceId ?? null,
         interfaceType: eni.InterfaceType ?? null,
         description: eni.Description || null,
         instanceId: eni.Attachment?.InstanceId ?? null,
@@ -334,6 +339,7 @@ async function countNonDefaultVpcs(
 async function scanElasticIps(
   client: ScanClient,
   region: string,
+  accountId: string,
   signal?: AbortSignal,
 ): Promise<{ total: number; unassociated: PublicAddress[] }> {
   // DescribeAddresses is not paginated.
@@ -350,7 +356,8 @@ async function scanElasticIps(
       family: "ipv4" as const,
       privateIp: null,
       elasticIpAllocationId: a.AllocationId ?? null,
-      ipOwnerId: a.NetworkInterfaceOwnerId ?? null,
+      // An Elastic IP belongs to the account that allocated it: this one.
+      ipOwnerId: accountId,
       publicDnsName: null,
       networkInterfaceId: null,
       interfaceType: null,
@@ -542,8 +549,14 @@ export const behavior = {
           let prev: Record<string, unknown> | null = null;
           try {
             prev = await context.readResource?.(`region-${region}`) ?? null;
-          } catch {
-            return null; // No usable history; treat as never probed.
+          } catch (e) {
+            // Without history an errored region can't be kept on the list;
+            // say so rather than dropping it silently.
+            context.logger?.warning(
+              "Could not read the previous record for {region}; treating it as never probed: {error}",
+              { region, error: errorText(e) },
+            );
+            return null;
           }
           if (!prev) return null;
           if (typeof prev.lastKnownActive === "boolean") {
@@ -592,7 +605,7 @@ export const behavior = {
               const [enis, vpcs, eips] = await Promise.all([
                 scanInterfaces(client, r.name, regionSignal),
                 countNonDefaultVpcs(client, regionSignal),
-                scanElasticIps(client, r.name, regionSignal),
+                scanElasticIps(client, r.name, accountId, regionSignal),
               ]);
               addressesByRegion.set(r.name, [
                 ...enis.addresses,

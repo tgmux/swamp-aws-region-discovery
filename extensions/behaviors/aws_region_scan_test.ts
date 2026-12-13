@@ -328,6 +328,8 @@ Deno.test("a region that never answers times out and is recorded", async () => {
   >;
   assertEquals(errored.map((e) => e.region), ["us-west-2"]);
   assertStringIncludes(errored[0].error, "Timed out after 0.05s");
+  assertEquals(t.written("region-us-west-2")!.networkInterfaces, null);
+  assertEquals(t.written("region-us-west-2")!.active, null);
 });
 
 Deno.test("throws without writing when every probed region fails", async () => {
@@ -379,6 +381,7 @@ for (
     ["only an access key", { accessKeyId: "AKIAEXAMPLE" }],
     ["empty keys", { accessKeyId: "", secretAccessKey: "" }],
     ["a session token alone", { sessionToken: "token" }],
+    ["whitespace keys", { accessKeyId: " ", secretAccessKey: "\t" }],
     ["an empty session token", {
       accessKeyId: "AKIAEXAMPLE",
       secretAccessKey: "secret",
@@ -515,6 +518,7 @@ Deno.test("an Elastic IP on no interface is recorded once, an associated one is 
   const idle = addresses.find((a) => a.address === "198.51.100.21")!;
   assertEquals(idle.networkInterfaceId, null);
   assertEquals(idle.elasticIpAllocationId, "eipalloc-idle");
+  assertEquals(idle.ipOwnerId, ACCOUNT);
   assertEquals(t.written("public-ips")!.ipv4Count, 2);
 });
 
@@ -544,4 +548,45 @@ Deno.test("sends valid page sizes and normalises the home region", async () => {
     assertEquals(call.input.MaxResults, 1000);
   }
   assertEquals(fake.callsTo("DescribeRegions")[0].input.AllRegions, true);
+});
+
+Deno.test("a skipped region carries its last known state forward", async () => {
+  const fake = account();
+  const t = setup(fake, {
+    globalArgs: { skipRegions: ["us-west-2"] },
+    stored: {
+      "region-us-west-2": {
+        region: "us-west-2",
+        enabled: true,
+        skipped: false,
+        active: true,
+        lastKnownActive: true,
+        error: null,
+      },
+    },
+  });
+  await t.run();
+  const west = t.written("region-us-west-2")!;
+  assertEquals(west.skipped, true);
+  assertEquals(west.active, false);
+  assertEquals(west.lastKnownActive, true);
+  // Skipped means skipped: history never puts it back on the list.
+  assertEquals(t.written("summary")!.activeRegions, []);
+});
+
+Deno.test("unreadable history is reported, not silently ignored", async () => {
+  const fake = account({
+    "ec2:us-west-2:DescribeVpcs": () => {
+      throw awsError("RequestLimitExceeded", "slow down");
+    },
+  });
+  const t = setup(fake);
+  (t.context as { readResource: unknown }).readResource = () =>
+    Promise.reject(new Error("datastore offline"));
+  await t.run();
+
+  assertEquals(t.written("summary")!.assumedActiveRegions, []);
+  assertEquals(t.written("region-us-west-2")!.lastKnownActive, null);
+  const warnings = t.getLogsByLevel("warning").map((l) => JSON.stringify(l));
+  assert(warnings.some((w) => w.includes("datastore offline")));
 });
