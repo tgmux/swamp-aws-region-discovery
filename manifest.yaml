@@ -1,6 +1,7 @@
 manifestVersion: 1
 name: "@dodgy-cloud/aws-region-scan"
 version: "2026.12.13.1"
+license: MIT
 description: >-
   Finds the AWS regions an account actually uses. Lists every region
   (opt-in ones included) and marks a region active when it has network
@@ -11,6 +12,7 @@ behaviors:
   - aws_region_scan.ts
 additionalFiles:
   - README.md
+  - LICENSE
 labels:
   - aws
   - regions

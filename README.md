@@ -66,3 +66,7 @@ enabled region errors, or if the account-level calls fail.
 Read-only. Needs `sts:GetCallerIdentity`, `ec2:DescribeRegions`,
 `ec2:DescribeNetworkInterfaces`, `ec2:DescribeVpcs` and `ec2:DescribeAddresses`
 — all included in AWS's `ReadOnlyAccess` managed policy.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
